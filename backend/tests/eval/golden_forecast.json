@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "seed": "fixture-anchor",
+  "anchor": "2026-06-01T12:00:00+00:00",
+  "feeders": [
+    "FDR-N1",
+    "FDR-N2"
+  ],
+  "max_mape_percent": 12.0,
+  "non_inferiority_margin": 1.02,
+  "note": "Model must be within 2% of the seasonal-naive MAE on the 24h golden holdout. Beating the baseline is reported, not required."
+}

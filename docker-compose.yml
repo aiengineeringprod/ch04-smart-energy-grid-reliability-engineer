@@ -1,0 +1,166 @@
+name: smart-energy-grid-reliability-engineer
+
+# Secrets come from .env (never committed). Defaults in this file are DEMO values for local use only.
+# Production-style settings are described in docs/feature-flags.md and docs/production-readiness.md.
+
+x-backend-env: &backend-env
+  APP_ENV: ${APP_ENV:-development}
+  AUTH_MODE: ${AUTH_MODE:-dev}
+  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-grid}:${POSTGRES_PASSWORD:-grid_dev_password}@postgres:5432/${POSTGRES_DB:-grid}}
+  JWT_SECRET: ${JWT_SECRET:-demo-only-hs256-secret-change-me-0123456789}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-smart-energy-grid-api}
+  OIDC_ISSUER: ${OIDC_ISSUER:-}
+  OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+  SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+  EMBEDDING_DIM: ${EMBEDDING_DIM:-256}
+  AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+  AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+  AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${AZURE_OPENAI_EMBEDDING_DEPLOYMENT:-text-embedding-3-small}
+  AZURE_OPENAI_CHAT_DEPLOYMENT: ${AZURE_OPENAI_CHAT_DEPLOYMENT:-gpt-4o-mini}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  ADAPTER_FAULT_MODE: ${ADAPTER_FAULT_MODE:-none}
+  WORKFLOW_TIMEOUT_SECONDS: ${WORKFLOW_TIMEOUT_SECONDS:-30}
+  RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
+  FEATURE_OIDC_JWKS: ${FEATURE_OIDC_JWKS:-false}
+  FEATURE_AZURE_OPENAI_EMBEDDINGS: ${FEATURE_AZURE_OPENAI_EMBEDDINGS:-false}
+  FEATURE_AZURE_OPENAI_CHAT: ${FEATURE_AZURE_OPENAI_CHAT:-false}
+  FEATURE_OTEL_EXPORTER: ${FEATURE_OTEL_EXPORTER:-false}
+  FEATURE_RLS: ${FEATURE_RLS:-false}
+  FEATURE_SHARED_RATE_LIMIT: ${FEATURE_SHARED_RATE_LIMIT:-false}
+  FEATURE_LANGGRAPH_CHECKPOINTS: ${FEATURE_LANGGRAPH_CHECKPOINTS:-false}
+  FEATURE_REQUIRE_DB_TLS: ${FEATURE_REQUIRE_DB_TLS:-false}
+  FEATURE_EXPOSE_DOCS: ${FEATURE_EXPOSE_DOCS:-false}
+  FEATURE_EXPOSE_METRICS: ${FEATURE_EXPOSE_METRICS:-false}
+
+# Hardening shared by the Python services and the web container.
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: smart-energy-grid-reliability-engineer-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-grid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-grid_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-grid}
+    ports:
+      - "${POSTGRES_PORT:-5504}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-grid} -d ${POSTGRES_DB:-grid}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: smart-energy-grid-reliability-engineer-api
+    <<: *hardened
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *backend-env
+    ports:
+      - "${API_PORT:-8004}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/v1/health/ready', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+    restart: unless-stopped
+
+  mcp:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    container_name: smart-energy-grid-reliability-engineer-mcp
+    <<: *hardened
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *backend-env
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 9000
+    ports:
+      - "${MCP_PORT:-9004}:9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.create_connection(('localhost',9000),3); s.close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512M }
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: smart-energy-grid-reliability-engineer-web
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-3004}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+    restart: unless-stopped
+
+  # Optional: only started with `docker compose --profile shared-rate-limit up -d`.
+  # Needed by FEATURE_SHARED_RATE_LIMIT=true. Not exposed on the host.
+  redis:
+    image: redis:7.4-alpine
+    container_name: smart-energy-grid-reliability-engineer-redis
+    profiles: ["shared-rate-limit"]
+    user: "999:999"
+    <<: *hardened
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+    name: smart-energy-grid-reliability-engineer_pgdata

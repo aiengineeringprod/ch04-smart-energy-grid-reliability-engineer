@@ -1,0 +1,65 @@
+# CI for the smart-energy-grid-reliability-engineer project.
+# Runs the same commands as docs/test-report.md, plus lint and dependency audits.
+# STATUS: this workflow was written in phase 2 and has NOT been run in GitHub Actions.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL (pgvector) and API image
+        run: |
+          cp .env.example .env
+          docker compose up -d --build postgres api
+          docker compose ps
+      - name: Backend tests (full suite)
+        run: docker compose run --rm --no-deps api python -m pytest -p no:cacheprovider tests -q
+      - name: Backend lint
+        run: docker compose run --rm --no-deps api ruff check app tests alembic
+      - name: Backend dependency audit (lock file)
+        run: |
+          docker compose run --rm --no-deps -v "$PWD/backend:/project/backend:ro" api \
+            sh -c "pip install -q pip-audit && pip-audit -r /project/backend/requirements.lock.txt --progress-spinner off"
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
+
+  mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: backend
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env && docker compose up -d --build postgres api mcp
+      - name: MCP server tests
+        run: docker compose run --rm --no-deps mcp pytest mcp_server/tests -c mcp_server/pytest.ini -q
+      - if: always()
+        run: docker compose down -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Unit tests, typecheck and build
+        run: npx vitest run && npx tsc --noEmit && npx vite build
+      - name: Dependency audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
